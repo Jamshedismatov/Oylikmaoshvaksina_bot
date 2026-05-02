@@ -1,0 +1,221 @@
+"""
+МАОШ ТЕЛЕГРАМ БОТИ
+==================
+Ўрнатиш:
+  pip install python-telegram-bot openpyxl
+
+Ишга тушириш:
+  python maosh_bot.py
+"""
+
+import logging
+import os
+from telegram import Update, ReplyKeyboardMarkup, KeyboardButton
+from telegram.ext import (
+    Application, CommandHandler, MessageHandler,
+    filters, ContextTypes
+)
+import openpyxl
+import json
+from pathlib import Path
+
+BOT_TOKEN = "8353014739:AAEuY6akw9AiwSJ8DcCH0fDFP0bCRb5ZWKo"
+ADMIN_ID   = 286998839
+DB_FILE    = "users.json"
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+def load_db():
+    if Path(DB_FILE).exists():
+        return json.loads(Path(DB_FILE).read_text(encoding="utf-8"))
+    return {"users": {}, "salaries": {}}
+
+def save_db(db):
+    Path(DB_FILE).write_text(
+        json.dumps(db, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+def parse_excel(filepath: str) -> dict:
+    wb = openpyxl.load_workbook(filepath, read_only=True, data_only=True)
+    ws = wb.active
+    rows = list(ws.iter_rows(values_only=True))
+    header_idx = -1
+    col = {}
+    for i, row in enumerate(rows[:5]):
+        row_str = [str(c).upper() if c else "" for c in row]
+        if any("ОБЩАЯ" in c or "СУММА" in c for c in row_str):
+            header_idx = i
+            col["total"] = next((j for j, c in enumerate(row_str) if "ОБЩАЯ" in c or ("УММА" in c and j > 5)), None)
+            col["name"] = 0
+            col["phone"] = next((j for j, c in enumerate(row_str) if "ТЕЛЕФОН" in c or "PHONE" in c or "ТЕЛ" in c), None)
+            break
+    result = {}
+    current_filial = ""
+    month = Path(filepath).stem
+    for row in rows[header_idx + 1:]:
+        if not row or not row[col["name"]]:
+            continue
+        raw_name = str(row[col["name"]]).strip()
+        phone = ""
+        if col.get("phone") is not None and row[col["phone"]]:
+            phone = str(row[col["phone"]]).strip().replace(" ", "").replace("-", "")
+        else:
+            import re
+            phones = re.findall(r'[\d]{9,12}', raw_name.replace(" ", ""))
+            phone = phones[0] if phones else ""
+        if phone:
+            phone = phone.lstrip("+").lstrip("998")
+            if len(phone) == 9:
+                phone = "998" + phone
+        col1_val = row[1] if len(row) > 1 else None
+        is_filial = col1_val and str(col1_val).replace(".","").isdigit() and float(str(col1_val)) > 1_000_000
+        if is_filial:
+            current_filial = raw_name.split()[0] if raw_name else ""
+            continue
+        total_val = row[col["total"]] if col.get("total") is not None else None
+        if not total_val or str(total_val).strip() in ("", "None"):
+            continue
+        try:
+            amount = float(total_val)
+        except:
+            continue
+        if amount <= 0:
+            continue
+        import re
+        clean_name = re.sub(r'\d[\d\s]{7,}', '', raw_name).strip()
+        if phone:
+            result[phone] = {"name": clean_name, "filial": current_filial, "amount": amount, "month": month}
+    wb.close()
+    return result
+
+def salary_message(info: dict) -> str:
+    amount_fmt = f"{int(info['amount']):,}".replace(",", " ")
+    return (
+        f"💰 *Маош хисоб-варақи*\n"
+        f"━━━━━━━━━━━━━━━\n"
+        f"👤 *{info['name']}*\n"
+        f"📍 Филиал: {info.get('filial', '—')}\n"
+        f"📅 Ой: *{info['month']}*\n"
+        f"━━━━━━━━━━━━━━━\n"
+        f"💵 Маош: *{amount_fmt} сўм*\n"
+        f"━━━━━━━━━━━━━━━\n"
+        f"_Савол бўлса HR га мурожаат қилинг_"
+    )
+
+async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    btn = KeyboardButton("📱 Телефонимни юбориш", request_contact=True)
+    markup = ReplyKeyboardMarkup([[btn]], resize_keyboard=True, one_time_keyboard=True)
+    await update.message.reply_text(
+        f"Салом, {user.first_name}! 👋\n\nМаошингизни кўриш учун телефон рақамингизни юборинг:",
+        reply_markup=markup
+    )
+
+async def contact_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    contact = update.message.contact
+    user_id = str(update.effective_user.id)
+    phone = contact.phone_number.lstrip("+")
+    if not phone.startswith("998"):
+        phone = "998" + phone.lstrip("998")
+    db = load_db()
+    db["users"][user_id] = {"phone": phone, "name": contact.first_name}
+    save_db(db)
+    salary_info = None
+    for month_data in db.get("salaries", {}).values():
+        if phone in month_data:
+            salary_info = month_data[phone]
+            break
+    if salary_info:
+        await update.message.reply_text(salary_message(salary_info), parse_mode="Markdown")
+    else:
+        await update.message.reply_text("✅ Рақамингиз сақланди!\n\n📋 Маош маълумоти ҳали юкланмаган.\nОй бошида автоматик хабар оласиз.")
+
+async def my_salary(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    user_id = str(update.effective_user.id)
+    db = load_db()
+    if user_id not in db.get("users", {}):
+        await update.message.reply_text("Аввал /start босинг ва телефонингизни юборинг.")
+        return
+    phone = db["users"][user_id]["phone"]
+    found = []
+    for month, data in db.get("salaries", {}).items():
+        if phone in data:
+            found.append((month, data[phone]))
+    if not found:
+        await update.message.reply_text("📋 Маош маълумоти топилмади.")
+        return
+    found.sort(key=lambda x: x[0], reverse=True)
+    for _, info in found[:3]:
+        await update.message.reply_text(salary_message(info), parse_mode="Markdown")
+
+async def upload_excel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if user_id != ADMIN_ID:
+        await update.message.reply_text("❌ Рухсат йўқ.")
+        return
+    if not update.message.document:
+        await update.message.reply_text("Excel файлни юборинг (.xlsx)")
+        return
+    doc = update.message.document
+    if not doc.file_name.endswith((".xlsx", ".xls")):
+        await update.message.reply_text("Фақат .xlsx файл юборинг")
+        return
+    await update.message.reply_text("⏳ Файл ўқилmoqda...")
+    file = await ctx.bot.get_file(doc.file_id)
+    tmp_path = f"/tmp/{doc.file_name}"
+    await file.download_to_drive(tmp_path)
+    try:
+        salaries = parse_excel(tmp_path)
+        month = Path(tmp_path).stem
+        db = load_db()
+        if "salaries" not in db:
+            db["salaries"] = {}
+        db["salaries"][month] = salaries
+        save_db(db)
+        sent = 0
+        for uid, udata in db.get("users", {}).items():
+            uphone = udata.get("phone", "")
+            if uphone in salaries:
+                try:
+                    await ctx.bot.send_message(chat_id=int(uid), text=salary_message(salaries[uphone]), parse_mode="Markdown")
+                    sent += 1
+                except Exception as e:
+                    logger.warning(f"Хатолик {uid}: {e}")
+        await update.message.reply_text(f"✅ *{month}* — маош юкланди!\n\n📊 Жами: *{len(salaries)}* та\n📤 Юборилди: *{sent}* та", parse_mode="Markdown")
+    except Exception as e:
+        await update.message.reply_text(f"❌ Хатолик: {e}")
+    finally:
+        os.remove(tmp_path)
+
+async def send_all(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        return
+    db = load_db()
+    if not db.get("salaries"):
+        await update.message.reply_text("Маош маълумоти йўқ.")
+        return
+    last_month = sorted(db["salaries"].keys())[-1]
+    salaries = db["salaries"][last_month]
+    sent = 0
+    for uid, udata in db.get("users", {}).items():
+        if udata.get("phone") in salaries:
+            try:
+                await ctx.bot.send_message(chat_id=int(uid), text=salary_message(salaries[udata["phone"]]), parse_mode="Markdown")
+                sent += 1
+            except:
+                pass
+    await update.message.reply_text(f"✅ {sent} та ишчига юборилди.")
+
+def main():
+    app = Application.builder().token(BOT_TOKEN).build()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("maosh", my_salary))
+    app.add_handler(CommandHandler("yuborish", send_all))
+    app.add_handler(MessageHandler(filters.CONTACT, contact_handler))
+    app.add_handler(MessageHandler(filters.Document.ALL, upload_excel))
+    print("✅ Бот ишга тушди!")
+    app.run_polling()
+
+if __name__ == "__main__":
+    main()
